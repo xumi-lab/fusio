@@ -271,30 +271,29 @@ impl Fs for TokioFs {
 
     async fn open_options(&self, path: &Path, options: OpenOptions) -> Result<Self::File, Error> {
         let local_path = path_to_local(path).map_err(|err| Error::Path(Box::new(err)))?;
-        if !local_path.exists() {
-            if options.create {
-                if let Some(parent_path) = local_path.parent() {
+        if options.create {
+            if let Some(parent_path) = local_path.parent() {
+                if !parent_path.as_os_str().is_empty() {
                     create_dir_all(parent_path).await?;
                 }
-
-                tokio::fs::File::create(&local_path).await?;
-            } else {
-                return Err(Error::Path(Box::new(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "Path not found and option.create is false",
-                ))));
             }
         }
 
-        let absolute_path = std::fs::canonicalize(&local_path).unwrap();
         let file = tokio::fs::OpenOptions::new()
             .read(options.read)
-            .write(options.write)
+            .write(options.write || (options.create && options.truncate))
             .create(options.create)
             .append(!options.truncate)
             .truncate(options.truncate)
-            .open(&absolute_path)
-            .await?;
+            .open(&local_path)
+            .await
+            .map_err(|err| {
+                if !options.create && err.kind() == ErrorKind::NotFound {
+                    Error::Path(Box::new(err))
+                } else {
+                    Error::Io(err)
+                }
+            })?;
 
         Ok(TokioFile::new(file))
     }
@@ -699,5 +698,99 @@ mod tests {
         let loaded = fs.load_with_tag(&path).await.unwrap().unwrap();
         assert_eq!(loaded.0, updated);
         assert_eq!(loaded.1, tag2);
+    }
+
+    #[tokio::test]
+    async fn open_options_missing_file_returns_not_found_without_panic() {
+        let fs = TokioFs;
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("missing.sst");
+        let path = Path::from_absolute_path(&local).unwrap();
+
+        let err = fs
+            .open_options(&path, OpenOptions::default().read(true))
+            .await
+            .err()
+            .expect("missing file without create=true must return Err");
+        match err {
+            Error::Path(source) => {
+                let io_err = source
+                    .downcast_ref::<io::Error>()
+                    .expect("Error::Path should wrap io::Error");
+                assert_eq!(io_err.kind(), ErrorKind::NotFound);
+            }
+            other => panic!("expected Error::Path(NotFound), got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn open_options_concurrent_delete_does_not_panic() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("race.lease");
+        let path = Path::from_absolute_path(&local).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let writer_path = path.clone();
+        let writer_local = local.clone();
+        let stop_writer = Arc::clone(&stop);
+        let writer = tokio::spawn(async move {
+            let fs = TokioFs;
+            for i in 0..300 {
+                let opts = OpenOptions::default()
+                    .create(true)
+                    .write(true)
+                    .truncate(true);
+                if let Ok(_f) = fs.open_options(&writer_path, opts).await {
+                    let _ = std::fs::remove_file(&writer_local);
+                }
+                if i % 25 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            stop_writer.store(true, Ordering::Release);
+        });
+
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let reader_path = path.clone();
+            let stop_reader = Arc::clone(&stop);
+            readers.push(tokio::spawn(async move {
+                let fs = TokioFs;
+                while !stop_reader.load(Ordering::Acquire) {
+                    match fs
+                        .open_options(&reader_path, OpenOptions::default().read(true))
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(Error::Path(source)) => {
+                            if let Some(io_err) = source.downcast_ref::<io::Error>() {
+                                assert_eq!(io_err.kind(), ErrorKind::NotFound);
+                            }
+                        }
+                        Err(Error::Io(io_err)) => {
+                            assert!(
+                                matches!(
+                                    io_err.kind(),
+                                    ErrorKind::NotFound | ErrorKind::PermissionDenied
+                                ),
+                                "unexpected io error: {io_err:?}"
+                            );
+                        }
+                        Err(other) => panic!("unexpected open_options error: {other:?}"),
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+
+        writer.await.expect("writer task must not panic");
+        for r in readers {
+            r.await.expect("reader task must not panic");
+        }
     }
 }
