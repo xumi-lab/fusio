@@ -16,7 +16,9 @@ pub enum RetryClass {
 pub fn classify_error(err: &Error) -> RetryClass {
     match err {
         Error::PreconditionFailed => RetryClass::DurableConflict,
-        Error::Unimplemented(_) | Error::Corrupt(_) => RetryClass::Fatal,
+        Error::Unimplemented(_) | Error::Corrupt(_) | Error::WriterFenced { .. } => {
+            RetryClass::Fatal
+        }
         Error::Io(_) | Error::Other(_) => RetryClass::RetryTransient,
     }
 }

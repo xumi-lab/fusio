@@ -212,6 +212,16 @@ where
     }
 }
 
+fn is_not_found_error(err: &FsError) -> bool {
+    match err {
+        FsError::Io(io) => io.kind() == std::io::ErrorKind::NotFound,
+        FsError::Path(source) => source
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound),
+        _ => false,
+    }
+}
+
 impl<FS, T> LeaseStore for LeaseStoreImpl<FS, T>
 where
     FS: Fs + FsCas + Clone + MaybeSend + MaybeSync + 'static,
@@ -289,17 +299,38 @@ where
                 format!("{}/leases", self.prefix)
             };
             let prefix_path = Path::from(dir);
-            let stream = self.fs.list(&prefix_path).await?;
+            let stream = match self.fs.list(&prefix_path).await {
+                Ok(stream) => stream,
+                Err(err) if is_not_found_error(&err) => return Ok(out),
+                Err(err) => return Err(err.into()),
+            };
             futures_util::pin_mut!(stream);
             let now_ms = now.as_millis().min(u128::from(u64::MAX)) as u64;
             while let Some(item) = stream.next().await {
-                let meta = item?;
-                let mut f = self
+                let meta = match item {
+                    Ok(meta) => meta,
+                    Err(err) if is_not_found_error(&err) => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                if !meta.path.as_ref().ends_with(".json") {
+                    continue;
+                }
+                let mut f = match self
                     .fs
                     .open_options(&meta.path, OpenOptions::default())
-                    .await?;
+                    .await
+                {
+                    Ok(file) => file,
+                    Err(err) if is_not_found_error(&err) => continue,
+                    Err(err) => return Err(err.into()),
+                };
                 let (res, bytes) = f.read_to_end_at(Vec::new(), 0).await;
-                res?;
+                if let Err(err) = res {
+                    if is_not_found_error(&err) {
+                        continue;
+                    }
+                    return Err(err.into());
+                }
                 if let Ok(doc) = serde_json::from_slice::<LeaseDoc>(&bytes) {
                     if doc.expires_at_ms > now_ms {
                         out.push(ActiveLease {
@@ -504,7 +535,7 @@ mod tests {
     fn lease_first_attempt_success_no_retry_suffix() {
         block_on(async move {
             let fs = FailingFs::new(0);
-            let timer = fusio::executor::NoopExecutor::default();
+            let timer = fusio::executor::NoopExecutor;
             let policy = BackoffPolicy::default();
             let store = LeaseStoreImpl::new(fs, "", policy, timer);
             let ttl = Duration::from_secs(60);
@@ -545,7 +576,7 @@ mod tests {
     fn lease_retry_on_transient_errors() {
         block_on(async move {
             let fs = FailingFs::new(2);
-            let timer = fusio::executor::NoopExecutor::default();
+            let timer = fusio::executor::NoopExecutor;
             let policy = BackoffPolicy {
                 base_ms: 1,
                 max_ms: 10,
@@ -583,7 +614,7 @@ mod tests {
     fn lease_retry_exhaustion() {
         block_on(async move {
             let fs = FailingFs::new(100);
-            let timer = fusio::executor::NoopExecutor::default();
+            let timer = fusio::executor::NoopExecutor;
             let policy = BackoffPolicy {
                 base_ms: 1,
                 max_ms: 10,
@@ -601,6 +632,153 @@ mod tests {
             assert!(result.is_err());
             let err = result.unwrap_err();
             assert!(matches!(err, Error::Io(_)));
+        })
+    }
+
+    #[test]
+    fn list_active_ignores_missing_dir_temp_files_and_raced_not_found() {
+        use fusio::Write;
+
+        #[derive(Clone)]
+        struct VanishingOpenFs {
+            inner: InMemoryFs,
+            vanishing_suffix: String,
+        }
+
+        impl Fs for VanishingOpenFs {
+            type File = <InMemoryFs as Fs>::File;
+
+            fn file_system(&self) -> FileSystemTag {
+                self.inner.file_system()
+            }
+
+            async fn open_options(
+                &self,
+                path: &Path,
+                options: OpenOptions,
+            ) -> Result<Self::File, FsError> {
+                if path.as_ref().ends_with(&self.vanishing_suffix) {
+                    return Err(FsError::Io(IoError::new(
+                        ErrorKind::NotFound,
+                        "lease released concurrently",
+                    )));
+                }
+                self.inner.open_options(path, options).await
+            }
+
+            async fn create_dir_all(path: &Path) -> Result<(), FsError> {
+                InMemoryFs::create_dir_all(path).await
+            }
+
+            async fn list(
+                &self,
+                path: &Path,
+            ) -> Result<
+                impl Stream<Item = Result<FileMeta, FsError>> + fusio_core::MaybeSend,
+                FsError,
+            > {
+                self.inner.list(path).await
+            }
+
+            async fn remove(&self, path: &Path) -> Result<(), FsError> {
+                self.inner.remove(path).await
+            }
+
+            async fn copy(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+                self.inner.copy(from, to).await
+            }
+
+            async fn link(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+                self.inner.link(from, to).await
+            }
+
+            async fn exists(&self, path: &Path) -> Result<bool, FsError> {
+                self.inner.exists(path).await
+            }
+        }
+
+        impl FsCas for VanishingOpenFs {
+            fn load_with_tag(
+                &self,
+                path: &Path,
+            ) -> Pin<
+                Box<dyn MaybeSendFuture<Output = Result<Option<(Vec<u8>, String)>, FsError>> + '_>,
+            > {
+                self.inner.load_with_tag(path)
+            }
+
+            fn put_conditional(
+                &self,
+                path: &Path,
+                payload: &[u8],
+                content_type: Option<&str>,
+                metadata: Option<Vec<(String, String)>>,
+                condition: CasCondition,
+            ) -> Pin<Box<dyn MaybeSendFuture<Output = Result<String, FsError>> + '_>> {
+                self.inner
+                    .put_conditional(path, payload, content_type, metadata, condition)
+            }
+        }
+
+        block_on(async move {
+            let fs = InMemoryFs::new();
+            let timer = fusio::executor::NoopExecutor;
+            let store = LeaseStoreImpl::new(
+                fs.clone(),
+                "missing-prefix",
+                BackoffPolicy::default(),
+                timer.clone(),
+            );
+
+            // 1) Missing directory returns empty without error
+            let empty = store
+                .list_active(Duration::from_secs(0))
+                .await
+                .expect("missing leases dir");
+            assert!(empty.is_empty());
+
+            // 2) Create a real lease, plus a non-.json staging file under leases/
+            let active = store
+                .create(42, None, None, LeaseKind::Read, Duration::from_secs(60))
+                .await
+                .expect("create lease");
+            let mut tmp_file = fs
+                .open_options(
+                    &Path::from("missing-prefix/leases/pending.tmp"),
+                    OpenOptions::default().create(true).write(true),
+                )
+                .await
+                .expect("open tmp");
+            let (res, _) = tmp_file.write_all(&b"{not-json"[..]).await;
+            res.expect("write tmp");
+
+            // Also simulate a vanished lease file during list -> open_options race
+            let mut gone_file = fs
+                .open_options(
+                    &Path::from("missing-prefix/leases/raced-lease.json"),
+                    OpenOptions::default().create(true).write(true),
+                )
+                .await
+                .expect("open raced");
+            let (res, _) = gone_file.write_all(&b"{}"[..]).await;
+            res.expect("write raced");
+
+            let racing_store = LeaseStoreImpl::new(
+                VanishingOpenFs {
+                    inner: fs,
+                    vanishing_suffix: "raced-lease.json".to_string(),
+                },
+                "missing-prefix",
+                BackoffPolicy::default(),
+                timer,
+            );
+            let listed = racing_store
+                .list_active(Duration::from_secs(0))
+                .await
+                .expect("list_active ignores non-json and NotFound");
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].id, active.id);
+            assert_eq!(listed[0].snapshot_txn_id, 42);
         })
     }
 }

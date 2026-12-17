@@ -18,12 +18,18 @@ pub mod snapshot; // Snapshot types and snapshot-bound reader // Unified read/wr
 pub use lease::{keeper::LeaseKeeper, ActiveLease, LeaseHandle, LeaseKind};
 
 pub use crate::{
+    branch::{BranchRefData, BranchRefStore, FsBranchRefStore, TagRefData},
     checkpoint::{CheckpointId, CheckpointMeta, CheckpointStore, CheckpointStoreImpl},
-    head::{HeadStore, HeadStoreImpl},
+    gc::{
+        build_multi_root_gc_plan, compute_multi_root_retention, MultiRootGcRoots,
+        MultiRootRetention,
+    },
+    head::{HeadStore, HeadStoreImpl, HeadTag},
     lease::{LeaseStore, LeaseStoreImpl},
     segment::{ObjectHead, SegmentIo, SegmentMeta, SegmentStoreImpl},
 };
-pub(crate) mod backoff;
+pub mod backoff;
+pub mod branch;
 pub use backoff::BackoffPolicy;
 pub mod context;
 pub use context::ManifestContext;
@@ -87,6 +93,7 @@ mod tests {
             last_segment_seq: None,
             last_txn_id: 7,
             merge_tree: Default::default(),
+            ..Default::default()
         };
         // First publish should succeed as if_not_exists
         let tag = block_on(store.put(&head, PutCondition::IfNotExists)).unwrap();

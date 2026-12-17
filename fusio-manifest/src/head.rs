@@ -44,6 +44,10 @@ pub struct HeadJson {
     pub last_txn_id: u64,
     #[serde(default)]
     pub merge_tree: MergeTreeState,
+    #[serde(default)]
+    pub writer_epoch: u64,
+    #[serde(default)]
+    pub parent_checkpoint: Option<CheckpointId>,
 }
 
 /// Backend abstraction for publishing and fetching HEAD with conditional semantics.

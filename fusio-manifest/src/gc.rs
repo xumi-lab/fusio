@@ -1,5 +1,6 @@
 //! GC plan object and CAS operations
 use core::time::Duration;
+use std::collections::BTreeSet;
 
 use fusio::{
     executor::Timer,
@@ -12,7 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     backoff::{classify_error, RetryClass},
-    head::PutCondition,
+    branch::{BranchRefData, TagRefData},
+    checkpoint::CheckpointId,
+    head::{HeadJson, PutCondition},
     types::Error,
     BackoffPolicy,
 };
@@ -41,6 +44,120 @@ pub struct GcPlan {
 pub struct CheckpointSpec {
     pub(crate) name: String,
     pub(crate) upto_lsn: u64,
+}
+
+/// Aggregated active roots across HEAD, branches, tags, and read leases for multi-branch GC.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MultiRootGcRoots {
+    pub head: Option<HeadJson>,
+    pub branches: Vec<BranchRefData>,
+    pub tags: Vec<TagRefData>,
+    pub active_lease_min_seq: Option<u64>,
+}
+
+/// Computed retention set across all active branches, tags, HEAD, and active leases.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MultiRootRetention {
+    pub protected_checkpoints: BTreeSet<CheckpointId>,
+    pub min_retained_segment_seq: Option<u64>,
+}
+
+fn fold_min_seq(cur: &mut Option<u64>, candidate: Option<u64>) {
+    if let Some(seq) = candidate {
+        *cur = Some(match *cur {
+            Some(prev) => prev.min(seq),
+            None => seq,
+        });
+    }
+}
+
+/// Computes the union of protected checkpoints and the lowest retained segment sequence across
+/// all active branches, immutable tags, main HEAD, and active snapshot leases.
+pub fn compute_multi_root_retention(roots: &MultiRootGcRoots) -> MultiRootRetention {
+    let mut protected_checkpoints = BTreeSet::new();
+    let mut min_retained_segment_seq: Option<u64> = roots.active_lease_min_seq;
+
+    if let Some(head) = &roots.head {
+        if let Some(ckpt) = &head.checkpoint_id {
+            protected_checkpoints.insert(ckpt.clone());
+        }
+        if let Some(parent_ckpt) = &head.parent_checkpoint {
+            protected_checkpoints.insert(parent_ckpt.clone());
+        }
+        for ckpt in head.merge_tree.levels.iter().flatten() {
+            protected_checkpoints.insert(ckpt.clone());
+        }
+        let head_floor = head
+            .merge_tree
+            .compacted_segment_seq
+            .map(|s| s.saturating_add(1))
+            .or(head.last_segment_seq);
+        fold_min_seq(&mut min_retained_segment_seq, head_floor);
+    }
+
+    for branch in &roots.branches {
+        if let Some(ckpt) = &branch.checkpoint_id {
+            protected_checkpoints.insert(ckpt.clone());
+        }
+        fold_min_seq(&mut min_retained_segment_seq, branch.last_segment_seq);
+    }
+
+    for tag in &roots.tags {
+        if let Some(ckpt) = &tag.checkpoint_id {
+            protected_checkpoints.insert(ckpt.clone());
+        }
+        fold_min_seq(&mut min_retained_segment_seq, tag.last_segment_seq);
+    }
+
+    MultiRootRetention {
+        protected_checkpoints,
+        min_retained_segment_seq,
+    }
+}
+
+/// Builds a multi-root mark-and-sweep [`GcPlan`] that never deletes any checkpoint or segment
+/// still reachable from any active branch, tag, HEAD, or active lease.
+pub fn build_multi_root_gc_plan(
+    against_head_tag: Option<String>,
+    not_before: Duration,
+    all_segments: &[u64],
+    all_checkpoints: &[(CheckpointId, String)],
+    roots: &MultiRootGcRoots,
+) -> GcPlan {
+    let retention = compute_multi_root_retention(roots);
+
+    let mut candidate_seqs: Vec<u64> = all_segments
+        .iter()
+        .copied()
+        .filter(|&seq| match retention.min_retained_segment_seq {
+            Some(min_seq) => seq < min_seq,
+            None => false,
+        })
+        .collect();
+    candidate_seqs.sort_unstable();
+    candidate_seqs.dedup();
+
+    let mut delete_segments: Vec<SegmentRange> = Vec::new();
+    for seq in candidate_seqs {
+        match delete_segments.last_mut() {
+            Some(last) if last.end.saturating_add(1) == seq => last.end = seq,
+            _ => delete_segments.push(SegmentRange::new(seq, seq)),
+        }
+    }
+
+    let delete_checkpoints = all_checkpoints
+        .iter()
+        .filter(|(id, _)| !retention.protected_checkpoints.contains(id))
+        .map(|(_, key)| key.clone())
+        .collect();
+
+    GcPlan {
+        against_head_tag,
+        not_before,
+        delete_segments,
+        delete_checkpoints,
+        make_checkpoints: Vec::new(),
+    }
 }
 
 impl GcPlan {
@@ -251,6 +368,72 @@ mod tests {
         let got2 = block_on(store.load()).unwrap().unwrap();
         assert_eq!(got2.1, tag2);
         assert_ne!(tag1, tag2);
+    }
+
+    #[test]
+    fn multi_root_gc_preserves_active_branches_tags_and_leases() {
+        let ckpt_main = CheckpointId::new(10);
+        let ckpt_branch = CheckpointId::new(6);
+        let ckpt_tag = CheckpointId::new(4);
+        let ckpt_orphan = CheckpointId::new(2);
+
+        let all_ckpts = vec![
+            (ckpt_orphan.clone(), "ckpt/2".to_string()),
+            (ckpt_tag.clone(), "ckpt/4".to_string()),
+            (ckpt_branch.clone(), "ckpt/6".to_string()),
+            (ckpt_main.clone(), "ckpt/10".to_string()),
+        ];
+        let all_segs = vec![1, 2, 3, 4, 5, 6, 8, 10, 12];
+
+        let mut roots = MultiRootGcRoots {
+            head: Some(HeadJson {
+                version: 1,
+                checkpoint_id: Some(ckpt_main.clone()),
+                last_segment_seq: Some(12),
+                last_txn_id: 12,
+                ..Default::default()
+            }),
+            branches: vec![BranchRefData {
+                branch_name: "feature/a".to_string(),
+                branch_id: 1,
+                checkpoint_id: Some(ckpt_branch.clone()),
+                last_segment_seq: Some(6),
+                ..Default::default()
+            }],
+            tags: vec![TagRefData {
+                tag_name: "v1.0".to_string(),
+                checkpoint_id: Some(ckpt_tag.clone()),
+                last_segment_seq: Some(4),
+                ..Default::default()
+            }],
+            active_lease_min_seq: Some(5),
+        };
+
+        let plan1 = build_multi_root_gc_plan(
+            Some("etag-1".to_string()),
+            Duration::from_secs(60),
+            &all_segs,
+            &all_ckpts,
+            &roots,
+        );
+        // Lowest active seq is tag's 4, so segments < 4 ([1,2,3]) can be collected; 4..=12 retained.
+        assert_eq!(plan1.delete_segments, vec![SegmentRange::new(1, 3)]);
+        assert_eq!(plan1.delete_checkpoints, vec!["ckpt/2".to_string()]);
+
+        // Drop feature/a -> ckpt_branch becomes orphaned; min_seq remains 4 from tag v1.0
+        roots.branches.clear();
+        let plan2 = build_multi_root_gc_plan(
+            Some("etag-2".to_string()),
+            Duration::from_secs(60),
+            &all_segs,
+            &all_ckpts,
+            &roots,
+        );
+        assert_eq!(plan2.delete_segments, vec![SegmentRange::new(1, 3)]);
+        assert_eq!(
+            plan2.delete_checkpoints,
+            vec!["ckpt/2".to_string(), "ckpt/6".to_string()]
+        );
     }
 }
 

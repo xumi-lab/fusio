@@ -337,6 +337,7 @@ where
                         last_segment_seq: None,
                         last_txn_id: 0,
                         merge_tree: Default::default(),
+                        ..Default::default()
                     },
                     PutCondition::IfNotExists,
                 ),
@@ -401,6 +402,8 @@ where
                 last_segment_seq: Some(max_seq),
                 last_txn_id: last_txn,
                 merge_tree: cur.merge_tree.clone(),
+                writer_epoch: cur.writer_epoch,
+                parent_checkpoint: cur.parent_checkpoint.clone(),
             };
 
             match store.head.put(&new_head, cond.clone()).await {

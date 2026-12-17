@@ -847,6 +847,7 @@ where
                     last_segment_seq: Some(next_seq),
                     last_txn_id: next_txn,
                     merge_tree: Default::default(),
+                    ..Default::default()
                 },
                 Some(h) => HeadJson {
                     version: h.version,
@@ -854,6 +855,8 @@ where
                     last_segment_seq: Some(next_seq),
                     last_txn_id: next_txn,
                     merge_tree: h.merge_tree,
+                    writer_epoch: h.writer_epoch,
+                    parent_checkpoint: h.parent_checkpoint,
                 },
             };
 
@@ -1000,6 +1003,7 @@ mod tests {
                         last_segment_seq: Some(10),
                         last_txn_id: 10,
                         merge_tree: Default::default(),
+                        ..Default::default()
                     },
                     PutCondition::IfNotExists,
                 )

@@ -234,6 +234,7 @@ where
                         last_segment_seq: None,
                         last_txn_id: 0,
                         merge_tree: MergeTreeState::default(),
+                        ..Default::default()
                     },
                     PutCondition::IfNotExists,
                     None,
@@ -324,6 +325,8 @@ where
                 last_segment_seq: cur.last_segment_seq,
                 last_txn_id: cur.last_txn_id,
                 merge_tree,
+                writer_epoch: cur.writer_epoch,
+                parent_checkpoint: cur.parent_checkpoint,
             };
 
             match self.store.head.put(&new_head, cond.clone()).await {
@@ -771,6 +774,8 @@ where
                 last_segment_seq: cur_head.last_segment_seq,
                 last_txn_id: cur_head.last_txn_id,
                 merge_tree: cur_head.merge_tree,
+                writer_epoch: cur_head.writer_epoch,
+                parent_checkpoint: cur_head.parent_checkpoint,
             };
             match self
                 .store

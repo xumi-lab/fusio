@@ -22,6 +22,16 @@ pub enum Error {
     /// CAS precondition failed (e.g., If-Not-Exists or If-Match).
     #[error("precondition failed")]
     PreconditionFailed,
+    /// Writer epoch fenced by a newer writer on the same branch.
+    #[error(
+        "writer fenced on branch '{branch}': expected epoch {expected_epoch}, actual \
+         {actual_epoch}"
+    )]
+    WriterFenced {
+        branch: String,
+        expected_epoch: u64,
+        actual_epoch: u64,
+    },
     /// Corrupt or invalid data encountered.
     #[error("corrupt data: {0}")]
     Corrupt(String),
